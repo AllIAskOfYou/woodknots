@@ -14,6 +14,9 @@ Three stages, each safe to rerun (finished and queued runs are skipped):
     python3 scripts/run_variance.py seg --env=cluster --evaluate       # 2. evaluate
     python3 scripts/run_variance.py seg --report article/var_seg.txt   # 3. report
 
+--partition P runs on tree-grouped partition P (common/data_splits/split_k5_g14_p<P>.json)
+instead of the default folds file, as <reference_config>_p<P>_s<i>.
+
 Standard library only. nnU-Net ignores the seed, so for it the runs differ by
 nondeterminism and hardware only.
 """
@@ -46,11 +49,14 @@ def queued_job_names() -> set[str]:
         return set()
 
 
-def launch(script: str, framework: str, reference: str, run: int, fold: int, env: str, dry_run: bool) -> bool:
+def launch(
+    script: str, framework: str, reference: str, run: int, fold: int, env: str, dry_run: bool,
+    prefix: str, overrides: list[str],
+) -> bool:
     """scripts/run.sh or scripts/evaluate.sh for run `run` of the reference."""
     cmd = [
         f"./scripts/{script}", framework, reference, str(fold), f"--env={env}",
-        "--", f"seed={run}", f"experiment.name={reference}_{run}",
+        "--", f"seed={run}", f"experiment.name={prefix}{run}", *overrides,
     ]
     if dry_run:
         print("   would run:", " ".join(cmd))
@@ -64,6 +70,7 @@ def main() -> int:
     ap.add_argument("--env", default="cluster", choices=["local", "cluster"])
     ap.add_argument("--num_runs", type=int, default=5)
     ap.add_argument("--reference_config", default="exp_reference")
+    ap.add_argument("--partition", type=int, default=None, help="tree-grouped partition; default: the config's folds file")
     stage = ap.add_mutually_exclusive_group()
     stage.add_argument("--evaluate", action="store_true", help="evaluate every predicted run")
     stage.add_argument("--report", metavar="OUTPUT", help="write the variance report (.json = full numbers)")
@@ -76,21 +83,32 @@ def main() -> int:
     if not (PROJECT_ROOT / fw / "conf" / "experiment" / f"{ref}.yaml").exists():
         raise SystemExit(f"no reference config {fw}/conf/experiment/{ref}.yaml")
 
+    prefix, overrides = f"{ref}_", []
+    if args.partition is not None:
+        prefix = f"{ref}_p{args.partition}_s"
+        split = f"common/data_splits/split_k5_g14_p{args.partition}.json"
+        if not (PROJECT_ROOT / split).exists():
+            raise SystemExit(f"no partition file {split}")
+        overrides = [f"dataset.folds.file_path=${{paths.project_root}}/{split}"]
+        if fw == "nnunet" and not (args.evaluate or args.report):
+            # nnU-Net trains on the split stored with its formatted dataset, not on file_path
+            raise SystemExit("--partition can't train nnunet yet: each partition needs its own dataset.id")
+
     if args.report:
         sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
         import seed_variance
 
-        runs = seed_variance.load_runs(PROJECT_ROOT / "results", fw, f"{ref}_")
+        runs = seed_variance.load_runs(PROJECT_ROOT / "results", fw, prefix)
         runs = {seed: folds for seed, folds in runs.items() if seed < args.num_runs}
         if len(runs) < 2:
-            raise SystemExit(f"need at least 2 evaluated runs of {ref}_<i>, found {len(runs)}")
+            raise SystemExit(f"need at least 2 evaluated runs of {prefix}<i>, found {len(runs)}")
         summary = seed_variance.summarize(runs)
-        report = seed_variance.render(summary, fw, f"{ref}_")
+        report = seed_variance.render(summary, fw, prefix)
         print(report, end="")
         out = Path(args.report)
         out.parent.mkdir(parents=True, exist_ok=True)
         if out.suffix == ".json":
-            out.write_text(json.dumps({"framework": fw, "reference_config": ref, **summary}, indent=2) + "\n")
+            out.write_text(json.dumps({"framework": fw, "reference_config": ref, "partition": args.partition, **summary}, indent=2) + "\n")
         else:
             out.write_text(report)
         print(f"\nSaved to {out}")
@@ -101,9 +119,9 @@ def main() -> int:
     todo, counts = [], {}
     for run in range(args.num_runs):
         for fold in range(num_folds()):
-            run_dir = PROJECT_ROOT / "results" / fw / f"{ref}_{run}" / f"fold_{fold}"
+            run_dir = PROJECT_ROOT / "results" / fw / f"{prefix}{run}" / f"fold_{fold}"
             predicted = (run_dir / PRED_COMPLETE).exists()
-            if f"{job_prefix}{fw}-{ref}_{run}-fold_{fold}" in queued:
+            if f"{job_prefix}{fw}-{prefix}{run}-fold_{fold}" in queued:
                 state = "queued"
             elif args.evaluate:
                 if not predicted:
@@ -118,13 +136,13 @@ def main() -> int:
             if state in ("to train", "to evaluate"):
                 todo.append((run, fold))
 
-    print(f"{fw} {ref}, {args.num_runs} runs x {num_folds()} folds: "
+    print(f"{fw} {prefix}<i>, {args.num_runs} runs x {num_folds()} folds: "
           + ", ".join(f"{n} {s}" for s, n in sorted(counts.items())))
     if fw == "nnunet" and not args.evaluate:
         print("note: nnU-Net ignores the seed; its runs differ by nondeterminism and hardware only.")
 
     script = "evaluate.sh" if args.evaluate else "run.sh"
-    failed = sum(not launch(script, fw, ref, run, fold, args.env, args.dry_run) for run, fold in todo)
+    failed = sum(not launch(script, fw, ref, run, fold, args.env, args.dry_run, prefix, overrides) for run, fold in todo)
     if todo and not args.dry_run:
         print(f"launched {len(todo) - failed}/{len(todo)} via {script}")
     return 1 if failed else 0

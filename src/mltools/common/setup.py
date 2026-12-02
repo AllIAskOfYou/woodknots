@@ -18,9 +18,17 @@ def get_experiment_names(framework_dir: Path) -> list[str]:
 def experiment_overrides(exp_name: str, config_names: list[str]) -> list[str] | None:
     """Hydra overrides that recreate a results dir's config: its own experiment
     config, or for a seed run <config>_<i> (scripts/run_variance.py) the base
-    config under that name. None if neither exists."""
+    config under that name, or for <config>_p<partition>_s<seed> also that
+    partition's folds file. None if none of them exists."""
     if exp_name in config_names:
         return [f"experiment={exp_name}"]
+    match = re.fullmatch(r"(.+)_p(\d+)_s(\d+)", exp_name)
+    if match and match.group(1) in config_names:
+        return [
+            f"experiment={match.group(1)}",
+            f"experiment.name={exp_name}",
+            f"dataset.folds.file_path=${{paths.project_root}}/common/data_splits/split_k5_g14_p{match.group(2)}.json",
+        ]
     match = re.fullmatch(r"(.+)_(\d+)", exp_name)
     if match and match.group(1) in config_names:
         return [f"experiment={match.group(1)}", f"experiment.name={exp_name}"]

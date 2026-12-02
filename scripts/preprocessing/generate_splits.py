@@ -1,6 +1,5 @@
 import argparse
-import json
-from mltools.common.data import get_folds
+from mltools.common.data import get_folds, write_folds
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
@@ -32,5 +31,4 @@ if __name__ == "__main__":
     splits = get_folds(args.data_dir, k=args.k, method=args.method, seed=args.seed)
     if args.output_path is None:
         args.output_path = f"{args.data_dir}/splits.json"
-    with open(args.output_path, "w") as f:
-        json.dump(splits, f, indent=4)
+    write_folds(args.output_path, splits)

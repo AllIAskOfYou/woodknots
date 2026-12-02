@@ -20,21 +20,21 @@ def split_k_fold(data: Any, k: int, fold: int, seed: int = 42):
     return train_indices, val_indices
 
 
+def count_bounds(count: int, k: int) -> tuple[int, int]:
+    """(floor, ceil) of count / k: how many of `count` items each of k folds may hold."""
+    return count // k, -(-count // k)
+
+
 @cache
 def _solve_optimal_partition(group_sizes: tuple[tuple[int, int], ...], k: int):
     """Use an exact CP-SAT (OR-Tools) formulation to partition item sizes
     into k folds with minimal difference in total item count, each fold
-    getting exactly n // k groups. group_sizes is a tuple of (index, size)
+    getting floor(n / k) to ceil(n / k) groups. group_sizes is a tuple of (index, size)
     pairs so it's hashable (and thus cacheable) — module-level (not nested)
     so the cache actually persists across calls instead of being recreated,
     empty, every time a caller builds a fresh partition."""
     n = len(group_sizes)
-    if n % k != 0:
-        raise ValueError(
-            f"CP-SAT partitioning requires the number of groups ({n}) to divide "
-            f"evenly by k ({k}); got remainder {n % k}."
-        )
-    groups_per_fold = n // k
+    min_groups, max_groups = count_bounds(n, k)
     sizes = [size for _, size in group_sizes]
 
     model = cp_model.CpModel()
@@ -46,9 +46,9 @@ def _solve_optimal_partition(group_sizes: tuple[tuple[int, int], ...], k: int):
     for i in range(n):
         model.Add(sum(x[i, f] for f in range(k)) == 1)
 
-    # Each fold gets exactly `groups_per_fold` groups
+    # Each fold gets min_groups to max_groups groups
     for f in range(k):
-        model.Add(sum(x[i, f] for i in range(n)) == groups_per_fold)
+        model.AddLinearConstraint(sum(x[i, f] for i in range(n)), min_groups, max_groups)
 
     # Fold size = sum of group sizes assigned to it
     fold_sizes = []
@@ -188,13 +188,9 @@ def _filter_groups(groups: list[list[str]], valid_ids: set[str]):
     return filtered_groups
 
 
-def get_fold(
-    data_dir: str,
-    k: int = 5,
-    fold: int = 0,
-    valid_ids: set[str] = None,
-    seed: int = 42,
-):
+def load_groups(data_dir: str, valid_ids: set[str] = None) -> list[list[str]]:
+    """groups.json of data_dir (one case-id list per log), restricted to valid_ids,
+    or to the images present in data_dir/images when valid_ids is None."""
     data_path = Path(data_dir)
     with open(data_path / "groups.json", "r") as f:
         groups = json.load(f)
@@ -203,29 +199,70 @@ def get_fold(
         files = os.listdir(data_path / "images")
         valid_ids = set(Path(file).stem for file in files)
     elif valid_ids is None:
-        raise ValueError("Either data_dir or valid_ids must be provided")
-    groups = _filter_groups(groups, valid_ids)
+        raise ValueError("data_dir must contain an 'images' subdirectory, or valid_ids must be provided")
+    return _filter_groups(groups, valid_ids)
 
+
+def log_names(num_logs: int) -> list[str]:
+    # Same names as scripts/article (T01 = first group of groups.json)
+    return [f"T{i + 1:02d}" for i in range(num_logs)]
+
+
+def load_log_metadata(path: str, groups: list[list[str]]) -> list[dict]:
+    logs = json.loads(Path(path).read_text())["logs"]
+    if len(logs) != len(groups):
+        raise ValueError(f"{path} lists {len(logs)} logs, groups.json has {len(groups)}")
+    for entry, cases in zip(logs, groups):
+        if entry["first_image"] != cases[0] or entry["n_images"] != len(cases):
+            raise ValueError(f"{path}: {entry['log']} does not match its group ({cases[0]}, {len(cases)} images)")
+    return logs
+
+
+def count_knots(data_dir: str, groups: list[list[str]], class_name: str = "wood_knot") -> list[int]:
+    """Annotations of class_name per group."""
+    coco = json.loads((Path(data_dir) / "annotations.json").read_text())
+    class_ids = {c["id"] for c in coco["categories"] if c["name"] == class_name}
+    case_of = {im["id"]: Path(im["file_name"]).stem for im in coco["images"]}
+    group_of = {case: g for g, cases in enumerate(groups) for case in cases}
+    counts = [0] * len(groups)
+    for ann in coco["annotations"]:
+        if ann["category_id"] in class_ids and case_of[ann["image_id"]] in group_of:
+            counts[group_of[case_of[ann["image_id"]]]] += 1
+    return counts
+
+
+def get_fold(
+    data_dir: str,
+    k: int = 5,
+    fold: int = 0,
+    valid_ids: set[str] = None,
+    seed: int = 42,
+):
+    groups = load_groups(data_dir, valid_ids)
     train_ids, val_ids = split_k_fold_by_groups(groups, k=k, fold=fold, seed=seed)
     return train_ids, val_ids
 
 
-def get_folds(data_dir: str, k: int = 5, method: str = "random", seed: int = 42) -> list[dict[str, list[str]]]:
-    data_path = Path(data_dir)
-    with open(data_path / "groups.json", "r") as f:
-        groups = json.load(f)
-
-    if os.path.exists(data_path / "images"):
-        files = os.listdir(data_path / "images")
-        valid_ids = set(Path(file).stem for file in files)
-    else:
-        raise ValueError("data_dir must contain an 'images' subdirectory")
-    groups = _filter_groups(groups, valid_ids)
-    print([len(group) for group in groups])
-
-    partition = partition_groups(groups, k=k, seed=seed, method=method)
+def folds_from_partition(groups: list[list[str]], partition: list[list[int]]) -> list[dict[str, list[str]]]:
+    """Folds-file contents for a partition of group indices: one {"train", "val"}
+    entry per fold, cases in partition order."""
+    k = len(partition)
     folds = list()
     for fold in range(k):
         train_ids, val_ids = _fold_from_partition(groups, partition, fold, k)
         folds.append({"train": train_ids, "val": val_ids})
     return folds
+
+
+def write_folds(path: str, folds: list | dict):
+    # The format of common/data_splits/*.json; keep it byte-stable.
+    with open(path, "w") as f:
+        json.dump(folds, f, indent=4)
+
+
+def get_folds(data_dir: str, k: int = 5, method: str = "random", seed: int = 42) -> list[dict[str, list[str]]]:
+    groups = load_groups(data_dir)
+    print([len(group) for group in groups])
+
+    partition = partition_groups(groups, k=k, seed=seed, method=method)
+    return folds_from_partition(groups, partition)
