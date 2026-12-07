@@ -20,3 +20,4 @@ results_sc2/
 **/*.sqsh
 sc_uv.lock
 /article/
+scratch_**
