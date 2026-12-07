@@ -1,7 +1,7 @@
 data/
 data_sc/
 .env
-.venv/
+.venv**/
 **/__pycache__/
 **/*.egg-info
 __SC

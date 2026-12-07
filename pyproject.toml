@@ -32,6 +32,24 @@ dependencies = [
     "ortools>=9.15.6755",
 ]
 
+[project.optional-dependencies]
+# 3D knot annotator (python -m mltools.annotator); see src/mltools/annotator/INSTALL.md
+annotator = [
+    "moderngl>=5.12",
+    "imgui-bundle>=1.92",
+    "glfw>=2.10",
+    "pycolmap>=3.11",
+]
+
+[project.scripts]
+knot-annotator = "mltools.annotator.app:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
 [build-system]
 requires = ["setuptools", "wheel"]
 build-backend = "setuptools.build_meta"
